@@ -54,6 +54,22 @@
 #      whose newest auto-clear-blocking-labels run is a failure is nominated
 #      (one read per such PR), and the nominate-auto-clear job sends exactly
 #      one repository_dispatch per nominated PR carrying only its number.
+#  15. #2689: the Codex P1 context through the real snapshot driver and the
+#      real relay-pending scan: drift exhausted on one PR is that PR's infra
+#      red while later PRs are still evaluated; a rate-limited driver run
+#      stops the pass and publishes the back-off red; a missing
+#      fingerprint helper reds every Codex P1 context without evaluating it;
+#      fork and Dependabot heads with a pending relay, an unverified marker or
+#      a failed scan are withheld, and same-repository heads are not scanned.
+#      Everywhere else a boundary driver runs the stub gate and reports it.
+#  16. #2690: the CodeRabbit context inside the sweep's pre/post surface
+#      fingerprint: a surface that changes while one PR's gate runs closes
+#      that PR's generation red while later PRs are still evaluated; each
+#      evaluation reads the four surfaces once before and once after the
+#      gate; a rate-limited gate stops the pass with the back-off red and no
+#      second surface read; a rate-limited fingerprint read after the gate
+#      stops it the same way; and an rc 3 hold after both reads failed on the
+#      limit is the back-off red.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -100,11 +116,16 @@ for g in merge-clearance-gate.sh codex-p1-gate.sh coderabbit-severity-gate.sh; d
   cat >"$TMP/work/scripts/$g" <<'SH'
 #!/usr/bin/env bash
 printf '%s\t%s\n' "$(basename "$0")" "$1" >>"$GATE_LOG"
+# #2690: the fake gh changes or fails this PR's CodeRabbit surface once its
+# CodeRabbit gate has run (CR_CHURN_PR, CR_POST_RL_PR).
+[ "$(basename "$0")" != coderabbit-severity-gate.sh ] || : >"$CR_RAN_DIR/$1"
 # RL_FAIL_PR: this PR's first gate fails the way an exhausted installation
 # budget makes gh fail (#2220): the API message on stderr, an infra rc.
 # RL_EXHAUST_BUCKET=graphql words it the way the GraphQL bucket does. Either
 # way the failure marks the budget exhausted for the fake gh (EXHAUST_FLAG).
-if [ "${RL_FAIL_PR:-}" = "$1" ]; then
+# RL_FAIL_GATE (#2689) moves the failure to the named gate on that PR.
+if [ "${RL_FAIL_PR:-}" = "$1" ] \
+    && { [ -z "${RL_FAIL_GATE:-}" ] || [ "$(basename "$0")" = "$RL_FAIL_GATE" ]; }; then
   : >"$EXHAUST_FLAG"
   if [ "${RL_EXHAUST_BUCKET:-core}" = graphql ]; then
     echo "gh: API rate limit already exceeded for installation ID 4242." >&2
@@ -113,6 +134,9 @@ if [ "${RL_FAIL_PR:-}" = "$1" ]; then
   fi
   exit 2
 fi
+# #2690: told that a surface read failed, the CodeRabbit gate holds (rc 3),
+# as the real one does when it reaches a clean verdict.
+[ "$(basename "$0")" != coderabbit-severity-gate.sh ] || [ -z "${CR_EVIDENCE_FAILURE:-}" ] || exit 3
 if [ "$(basename "$0")" = merge-clearance-gate.sh ]; then
   # MCG_RED_PRS (#2239): these PRs get a red clearance verdict.
   case " ${MCG_RED_PRS:-} " in *" $1 "*) echo "Merge clearance: FAIL"; exit 1 ;; esac
@@ -122,6 +146,32 @@ exit 0
 SH
   chmod +x "$TMP/work/scripts/$g"
 done
+# #2689: the Codex P1 context runs through the snapshot driver behind the
+# sweep's guards. These boundary doubles keep the cases above about targeting:
+# the driver runs the stub gate and reports its verdict, the relay scan finds
+# nothing pending, and the fingerprint helper is installed. Case 15 swaps in
+# the real driver and the real relay scan.
+cat >"$TMP/work/scripts/workflow/codex-p1-snapshot-retry.py" <<'SH'
+#!/usr/bin/env bash
+out=$(scripts/codex-p1-gate.sh "$1" "$2" 2>&1)
+rc=$?
+printf '%s\n' "$out"
+[ -z "${CODEX_P1_VERDICT_REPORT:-}" ] \
+  || printf '{"rc":%s,"title":"Codex feedback gate (boundary double)"}\n' "$rc" >"$CODEX_P1_VERDICT_REPORT"
+exit "$rc"
+SH
+printf '#!/bin/sh\necho "no relay pending (boundary double)"\necho "relay-source-inventory=[]"\n' >"$TMP/work/scripts/workflow/codex-p1-relay-pending.sh"
+cat >"$TMP/work/scripts/review-feedback-surface-fingerprint.sh" <<'SH'
+#!/usr/bin/env bash
+# FP_CHURN_PR (#2689): this PR's feedback surface changes on every read.
+if [ "${FP_CHURN_PR:-}" = "$1" ]; then
+  n=$(($(cat "$FP_COUNTER" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FP_COUNTER"; echo "fp-$1-$n"
+else
+  echo "fp-$1"
+fi
+SH
+chmod +x "$TMP/work/scripts/workflow/codex-p1-snapshot-retry.py" "$TMP/work/scripts/workflow/codex-p1-relay-pending.sh" \
+  "$TMP/work/scripts/review-feedback-surface-fingerprint.sh"
 
 cat >"$TMP/bin/gh" <<'PY'
 #!/usr/bin/env python3
@@ -144,6 +194,12 @@ while i < len(args):
     endpoint = a; i += 1
 fx = json.load(open(os.environ["FIXTURE"]))
 repo = os.environ["REPO"]
+def relay_late_started():
+    late = os.environ.get("RELAY_LATE_PR", "")
+    if not late:
+        return False
+    with open(os.environ["GATE_LOG"]) as gates:
+        return f"codex-p1-gate.sh\t{late}\n" in gates.read()
 if not (os.path.exists(os.environ.get("EXHAUST_FLAG", "/nonexistent"))
         and os.environ.get("RL_EXHAUST_WRITES") == "1" and endpoint != "rate_limit"):
     with open(os.environ["GH_LOG"], "a") as log:
@@ -193,8 +249,11 @@ elif method == "GET" and path == "/pulls":
 elif method == "GET" and re.fullmatch(r"/pulls/\d+", path):
     n = int(path.rsplit("/", 1)[1])
     # moved_heads (#2239): the live head differs from the enumerated one.
-    sha = fx.get("moved_heads", {}).get(str(n)) or next(p["head"]["sha"] for p in fx["prs"] if p["number"] == n)
-    body = {"head": {"sha": sha}}
+    pr_obj = next(p for p in fx["prs"] if p["number"] == n)
+    sha = fx.get("moved_heads", {}).get(str(n)) or pr_obj["head"]["sha"]
+    # The whole fixture object (#2689: the relay scan reads its fork flag,
+    # author and creation time), with the live head.
+    body = dict(pr_obj, head=dict(pr_obj["head"], sha=sha))
 elif method == "GET" and re.fullmatch(r"/commits/[^/]+/check-runs", path) \
         and fields.get("check_name") == "auto-clear-blocking-labels":
     # #2205: the nomination step's read of the newest auto-clear run.
@@ -227,6 +286,41 @@ elif method == "GET" and re.fullmatch(r"/commits/[^/]+/check-runs", path):
         body = {"check_runs": runs_for}
     else:
         body = {"check_runs": []}  # freshness / superseded-head probes: nothing newer
+elif method == "GET" and path == "/actions/workflows/codex-p1-gate.yml/runs":
+    # #2689: the relay scan's source-run inventory for one event kind.
+    if os.environ.get("RELAY_RUNS_FAIL") == "1":
+        sys.stderr.write("HTTP 502\n"); sys.exit(1)
+    runs_for = fx.get("relay_runs", {}).get(fields.get("event", ""), [])
+    # #3041 audit: RELAY_LATE_PR gains a new source run once its Codex P1
+    # gate has run, as a review edit starting a handoff mid-evaluation would.
+    if relay_late_started():
+        runs_for = runs_for + fx.get("late_relay_runs", {}).get(fields.get("event", ""), [])
+    body = {"total_count": len(runs_for), "workflow_runs": runs_for}
+elif method == "GET" and re.fullmatch(r"/issues/\d+/comments", path):
+    n = path.split("/")[2]
+    body = fx.get("comments", {}).get(n, [])
+    if relay_late_started() and os.environ.get("RELAY_LATE_MARKER") == "1":
+        body = body + fx.get("late_comments", {}).get(n, [])
+    # #2690: CR_CHURN_PR's PR-comment surface gains an acknowledgement while
+    # its CodeRabbit gate runs, so the fingerprint read after it differs.
+    if os.environ.get("CR_CHURN_PR") == n and os.path.exists(os.path.join(os.environ["CR_RAN_DIR"], n)):
+        body = body + [{"id": 4242, "updated_at": "2026-10-14T03:00:30Z", "body": "late acknowledgement"}]
+elif method == "GET" and re.fullmatch(r"/pulls/\d+/(reviews|comments)", path):
+    # #2690: the CodeRabbit surface fingerprint's review-object and inline
+    # reads. CR_POST_RL_PR's review read after its CodeRabbit gate fails on the
+    # exhausted installation budget.
+    n = path.split("/")[2]
+    # CR_BOTH_RL_PR's review read fails that way before the gate and after it.
+    if path.endswith("/reviews") and (os.environ.get("CR_BOTH_RL_PR") == n or (
+            os.environ.get("CR_POST_RL_PR") == n
+            and os.path.exists(os.path.join(os.environ["CR_RAN_DIR"], n)))):
+        open(os.environ["EXHAUST_FLAG"], "w").close()
+        sys.stderr.write("gh: API rate limit exceeded for installation ID 4242. (HTTP 403)\n"); sys.exit(1)
+    body = []
+elif method == "GET" and endpoint == "graphql" and "reviewThreads" in fields.get("query", ""):
+    # #2690: the fingerprint's thread-resolution read; no threads.
+    body = {"data": {"repository": {"pullRequest": {"reviewThreads": {
+        "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}}
 elif method == "POST" and path == "/check-runs":
     body = {"id": 900000000 + sum(1 for _ in open(os.environ["GH_LOG"])),
             "head_sha": fields["head_sha"], "name": fields["name"], "status": fields["status"],
@@ -267,7 +361,10 @@ def runs(status="completed", concl="success", done="2026-10-14T02:58:00Z", base=
                         "completed_at": done, "details_url": "https://github.com/o/r/actions/runs/1/job/2"})
     return out
 def pr(n, upd="2026-10-14T02:50:00Z"):
-    return {"number": n, "head": {"sha": f"{n:040x}"}, "updated_at": upd}
+    # A same-repository head as GitHub reports it: the head repository is the
+    # base repository by id, and the author is readable (#3041 audit).
+    return {"number": n, "head": {"sha": f"{n:040x}", "repo": {"fork": False, "id": 1}}, "base": {"repo": {"id": 1}},
+            "user": {"login": "nathanjohnpayne"}, "updated_at": upd}
 newest_hold = runs(base=1000) + [{"name": c, "id": 2000 + k, "status": "in_progress", "conclusion": None,
                                   "completed_at": None, "details_url": f"https://github.com/o/r/runs/{2000 + k}"} for k, c in enumerate(CTX)]
 fx = {
@@ -295,11 +392,12 @@ PY
 
 run_pass() {  # run_pass <label> <event_name> <run_head> <parent_event> <dispatch_pr>
   : >"$TMP/gates.log"; : >"$TMP/gh.log"; : >"$TMP/github-output"; rm -f "$TMP/exhausted" "$TMP/gh.log.rejected"
+  rm -rf "$TMP/cr-ran"; mkdir "$TMP/cr-ran"
   local rc=0
   (
     cd "$TMP/work"
     export PATH="$TMP/bin:$PATH" FIXTURE="$TMP/fixture.json" GH_LOG="$TMP/gh.log" GATE_LOG="$TMP/gates.log"
-    export REPO="acme/widget" GITHUB_RUN_ID=4242 GH_TOKEN=x EXHAUST_FLAG="$TMP/exhausted"
+    export REPO="acme/widget" GITHUB_RUN_ID=4242 GH_TOKEN=x EXHAUST_FLAG="$TMP/exhausted" CR_RAN_DIR="$TMP/cr-ran"
     export EVENT_NAME="$2" RUN_HEAD="$3" PARENT_EVENT="$4" DISPATCH_PR="$5"
     export GITHUB_OUTPUT="$TMP/github-output"
     export PARENT_NAME="${CASE_PARENT_NAME:-Merge Clearance Gate}"
@@ -843,6 +941,212 @@ fp_pass fp-schedule schedule "$FPA" "$FPA"
 check "the schedule-parent sweep never skips" \
   eval 'grep -q "^merge-clearance-gate.sh	1$" "$TMP/gates.log"'
 rm -f "$TMP/work/scripts/workflow/gate-input-fingerprint.sh"
+
+# ── 15. #2689: the Codex P1 guards with the real driver and relay scan ─
+# The sweep in codex-p1-gate.yml refuses clearance without the fingerprint
+# helper, evaluates through the snapshot driver, and withholds fork and
+# Dependabot heads whose read-only archive relay is pending. The publisher
+# now does the same, closing its own generation through rcg_close. The relay
+# scan's two trusted collaborators are doubles here: the source binder binds
+# every listed run, and the marker verifier drops a comment flagged
+# `unverified` (the sweep's own suite runs the real verifier).
+echo "#2689 Codex P1 guard cases"
+for f in codex-p1-snapshot-retry.py codex-p1-relay-pending.sh; do
+  cp "$TMP/work/scripts/workflow/$f" "$TMP/boundary-$f"
+  cp "$ROOT/scripts/workflow/$f" "$TMP/work/scripts/workflow/$f"
+done
+printf '#!/usr/bin/env bash\njq -c '"'"'{requires_relay:true,source_run_id:.id}'"'"'\n' \
+  >"$TMP/work/scripts/workflow/feedback-archive-relay-source.sh"
+printf 'import json, sys\nprint(json.dumps([c for c in json.load(sys.stdin) if not c.get("unverified")]))\n' \
+  >"$TMP/work/scripts/workflow/verified-relay-markers.py"
+chmod +x "$TMP/work/scripts/workflow/"*
+# codex_verdict <head>: "<closes>|<conclusion>|<title>" for the Codex P1
+# generations on <head>: how many PATCHes closed one, and the last of them.
+codex_verdict() {
+  python3 - "$TMP/gh.log" "$1" <<'PY2'
+import json, sys
+opened, out, n = {}, "absent", 0
+for index, line in enumerate(open(sys.argv[1]), 1):
+    method, endpoint, fields = line.rstrip("\n").split(" ", 2)
+    f = json.loads(fields)
+    if method == "POST" and endpoint.endswith("/check-runs"):
+        opened[900000000 + index] = f
+    elif method == "PATCH":
+        o = opened.get(int(endpoint.rsplit("/", 1)[1]), {})
+        if o.get("name") == "Codex P1 unresolved threads" and o.get("head_sha") == sys.argv[2]:
+            n += 1
+            out = f"{f.get('conclusion')}|{f.get('output[title]')}"
+print(f"{n}|{out}")
+PY2
+}
+# shellcheck disable=SC2034  # read inside the eval'd assertions below
+H1=$(printf '%040x' 1) H3=$(printf '%040x' 3)
+
+# Feedback drift on every attempt exhausts the driver's three snapshots
+# (rc 3): the sweep publishes that red and counts an infra error; so does the
+# publisher, once, on its own generation, and it goes on to the later PRs.
+: >"$TMP/fp-counter"
+FP_CHURN_PR=3 FP_COUNTER="$TMP/fp-counter" run_pass codex-drift workflow_run maintip schedule ""
+check "drift exhausted: the driver evaluated PR 3 three times, and every PR once otherwise" \
+  eval '[ "$(grep -c "^codex-p1-gate.sh	3$" "$TMP/gates.log")" = 3 ] && [ "$EVALUATED" = "1 2 3 4 5 6 7 8 9 10 11" ] && [ "$(grep -c "^codex-p1-gate.sh	1$" "$TMP/gates.log")" = 1 ]'
+check "drift exhausted: one red close of PR 3's Codex P1 generation, titled as the sweep titles it" \
+  eval '[ "$(codex_verdict "$H3")" = "1|failure|Codex feedback gate — snapshot recovery exhausted" ]'
+check "drift exhausted: the pass ends as an infra error, as the sweep does" eval '[ "$RC" -ne 0 ]'
+check "a stable feedback surface: the driver's clear verdict is published once, through the publisher's own close" \
+  eval '[ "$(codex_verdict "$H1")" = "1|success|Codex feedback gate (leased re-evaluation)" ]'
+
+# #2220 through the ported path: the Codex P1 gate fails on the exhausted
+# installation budget inside the driver. The pass stops there, the red carries
+# the back-off mark and the reset, and no later PR or context is evaluated.
+RL_FAIL_PR=3 RL_FAIL_GATE=codex-p1-gate.sh run_pass codex-ratelimit workflow_run "$H1" pull_request ""
+check "rate-limited driver run: nothing is evaluated after it" \
+  [ "$(gates_ran)" = "coderabbit-severity-gate.sh:1 codex-p1-gate.sh:1 codex-p1-gate.sh:3 merge-clearance-gate.sh:1 merge-clearance-gate.sh:3" ]
+check "rate-limited driver run: PR 3's Codex P1 red carries the back-off title and the reset" \
+  eval '[ "$(codex_verdict "$H3")" = "1|failure|Codex P1 unresolved threads — installation API budget exhausted (rc=2); re-evaluated after 2026-10-14T03:20:00Z" ]'
+check "rate-limited driver run: PR 3's CodeRabbit context and every later PR are left as they were" \
+  eval '[ "$(posts "$H3" in_progress)" = 2 ] && [ "$(posts "$H3" completed)" = 2 ] && [ -z "$(writes_outside "$H1" "$H3")" ] && [ "$RC" -ne 0 ] && grep -q "Not evaluated: #4 #5 #7 #8 #9 #10 #11" "$TMP/out.log"'
+
+# Fingerprint helper missing: every Codex P1 context is red without being
+# evaluated, the other two contexts are evaluated as usual, and the pass is an
+# infra error, as in the sweep.
+mv "$TMP/work/scripts/review-feedback-surface-fingerprint.sh" "$TMP/fp-helper"
+run_pass codex-no-fp workflow_run maintip schedule ""
+mv "$TMP/fp-helper" "$TMP/work/scripts/review-feedback-surface-fingerprint.sh"
+check "missing fingerprint helper: no Codex P1 evaluation, every other context still evaluated" \
+  eval '! grep -q "^codex-p1-gate.sh" "$TMP/gates.log" && [ "$EVALUATED" = "1 2 3 4 5 6 7 8 9 10 11" ] && [ "$(grep -c "^coderabbit-severity-gate.sh" "$TMP/gates.log")" = 11 ]'
+check "missing fingerprint helper: each Codex P1 generation closes red, as the sweep closes it" \
+  eval '[ "$(codex_verdict "$H1")" = "1|failure|Codex P1 gate — fingerprint helper unavailable" ] && [ "$(codex_verdict "$H3")" = "1|failure|Codex P1 gate — fingerprint helper unavailable" ] && [ "$RC" -ne 0 ]'
+
+# The relay guard. 21 is a fork whose source run has no terminal marker, 22 a
+# same-repository Dependabot PR whose source run has a verified one, 23 a fork
+# whose only marker the verifier does not verify, and 24 a same-repository
+# human PR. A title lookalike for PR #210 binds nothing here.
+python3 - "$TMP/fixture.json" "$TMP/fx-relay.json" <<'PY2'
+import json, sys
+fx = json.load(open(sys.argv[1]))
+# Same-repository heads carry the base repository's id (#3041 audit); a fork
+# carries its own, and a deleted fork has no head repository at all.
+def pr(n, fork, login):
+    head_repo = None if fork is None else {"fork": fork, "id": 2 if fork else 1}
+    return {"number": n, "head": {"sha": f"{n:040x}", "repo": head_repo}, "base": {"repo": {"id": 1}},
+            "user": {"login": login},
+            "created_at": "2026-10-14T01:00:00Z", "updated_at": "2026-10-14T02:50:00Z"}
+fx["prs"] = [pr(21, True, "outside"), pr(22, False, "dependabot[bot]"), pr(23, True, "outside"), pr(24, False, "maintainer"),
+             pr(25, None, "outside")]
+fx["relay_runs"] = {"pull_request": [{"id": 501, "display_title": "Codex P1 Gate relay-v1 PR #21"},
+                                     {"id": 601, "display_title": "Codex P1 Gate relay-v1 PR #22"},
+                                     {"id": 701, "display_title": "Codex P1 Gate relay-v1 PR #23"},
+                                     {"id": 801, "display_title": "Codex P1 Gate relay-v1 PR #25"},
+                                     {"id": 901, "display_title": "Codex P1 Gate relay-v1 PR #210"}]}
+marker = "<!-- mergepath-feedback-archive-relay:v1 run=%d status=complete -->"
+fx["comments"] = {"22": [{"user": {"login": "github-actions[bot]"}, "body": marker % 601}],
+                  "23": [{"user": {"login": "github-actions[bot]"}, "body": marker % 701, "unverified": True}]}
+# A handoff that starts while PR 22's Codex P1 gate evaluates, and (with
+# RELAY_LATE_MARKER=1) also completes before the post-evaluation scan.
+fx["late_relay_runs"] = {"pull_request": [{"id": 602, "display_title": "Codex P1 Gate relay-v1 PR #22"}]}
+fx["late_comments"] = {"22": [{"user": {"login": "github-actions[bot]"}, "body": marker % 602}]}
+json.dump(fx, open(sys.argv[2], "w"))
+PY2
+# shellcheck disable=SC2034  # read inside the eval'd assertions below
+H21=$(printf '%040x' 21) H22=$(printf '%040x' 22) H23=$(printf '%040x' 23) H24=$(printf '%040x' 24) H25=$(printf '%040x' 25)
+relay_reads() { grep -c 'actions/workflows/codex-p1-gate.yml/runs' "$TMP/gh.log" || true; }
+CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay workflow_run maintip schedule ""
+check "pending relay: the fork head is withheld red without a Codex P1 evaluation" \
+  eval '[ "$(codex_verdict "$H21")" = "1|failure|Codex P1 gate — archive preparation failed" ] && ! grep -q "^codex-p1-gate.sh	21$" "$TMP/gates.log" && grep -q "^merge-clearance-gate.sh	21$" "$TMP/gates.log"'
+check "verified relay: the Dependabot head is evaluated and cleared" \
+  eval '[ "$(codex_verdict "$H22")" = "1|success|Codex feedback gate (leased re-evaluation)" ]'
+check "unverified relay marker: the fork head stays withheld" \
+  eval '[ "$(codex_verdict "$H23")" = "1|failure|Codex P1 gate — archive preparation failed" ] && ! grep -q "^codex-p1-gate.sh	23$" "$TMP/gates.log"'
+check "same-repository head: evaluated, and no relay source scan is spent on it" \
+  eval '[ "$(codex_verdict "$H24")" = "1|success|Codex feedback gate (leased re-evaluation)" ] && [ "$(relay_reads)" = 20 ]'
+check "deleted fork (head.repo null): scanned like a fork and withheld while its relay is pending" \
+  eval '[ "$(codex_verdict "$H25")" = "1|failure|Codex P1 gate — archive preparation failed" ] && ! grep -q "^codex-p1-gate.sh	25$" "$TMP/gates.log"'
+check "a pending relay is not an infra error, as in the sweep" eval '[ "$RC" -eq 0 ]'
+# #3041 audit: a handoff that starts while PR 22's gate evaluates is pending
+# at the re-scan after the driver, so the clean verdict is not published.
+RELAY_LATE_PR=22 CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay-late workflow_run maintip schedule ""
+check "relay started during evaluation: the Dependabot head's clean verdict is withheld red" \
+  eval '[ "$(codex_verdict "$H22")" = "1|failure|Codex P1 gate — archive preparation failed" ] && grep -q "^codex-p1-gate.sh	22$" "$TMP/gates.log" && grep -q "still pending for source run(s) 602" "$TMP/out.log"'
+# ...and one that also completes before the re-scan changed the archive the
+# driver read: an infrastructure red, so the next pass evaluates afresh.
+RELAY_LATE_PR=22 RELAY_LATE_MARKER=1 CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay-late-done workflow_run maintip schedule ""
+check "relay started and completed during evaluation: changed inventory is an infra red, not a clearance" \
+  eval '[ "$(codex_verdict "$H22")" = "1|failure|Codex P1 gate — archive changed during evaluation" ] && [ "$RC" -ne 0 ]'
+RELAY_RUNS_FAIL=1 CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay-error workflow_run maintip schedule ""
+check "failed relay scan: every relay head is withheld red and the pass is an infra error" \
+  eval '[ "$(codex_verdict "$H21")" = "1|failure|Codex P1 gate — archive preparation failed" ] && [ "$(codex_verdict "$H22")" = "1|failure|Codex P1 gate — archive preparation failed" ] && [ "$(codex_verdict "$H24")" = "1|success|Codex feedback gate (leased re-evaluation)" ] && [ "$RC" -ne 0 ] && grep -q "source run scan failed closed" "$TMP/out.log"'
+for f in codex-p1-snapshot-retry.py codex-p1-relay-pending.sh; do
+  cp "$TMP/boundary-$f" "$TMP/work/scripts/workflow/$f"
+done
+rm -f "$TMP/work/scripts/workflow/feedback-archive-relay-source.sh" "$TMP/work/scripts/workflow/verified-relay-markers.py"
+
+# ── 16. #2690: the CodeRabbit surface fingerprint bracket ─────────────
+echo "#2690 CodeRabbit surface bracket cases"
+# cr_verdict <head>: "<closes>|<conclusion>|<title>" for the CodeRabbit
+# generations on <head>, as codex_verdict reads the Codex P1 ones.
+cr_verdict() {
+  python3 - "$TMP/gh.log" "$1" <<'PY2'
+import json, sys
+opened, out, n = {}, "absent", 0
+for index, line in enumerate(open(sys.argv[1]), 1):
+    method, endpoint, fields = line.rstrip("\n").split(" ", 2)
+    f = json.loads(fields)
+    if method == "POST" and endpoint.endswith("/check-runs"):
+        opened[900000000 + index] = f
+    elif method == "PATCH":
+        o = opened.get(int(endpoint.rsplit("/", 1)[1]), {})
+        if o.get("name") == "CodeRabbit unresolved blocking findings" and o.get("head_sha") == sys.argv[2]:
+            n += 1
+            out = f"{f.get('conclusion')}|{f.get('output[title]')}"
+print(f"{n}|{out}")
+PY2
+}
+# surface_reads <pr>: "<comments> <reviews> <inline> <threads>", how many
+# times this pass read each of the PR's four CodeRabbit surfaces.
+surface_reads() {
+  printf '%s %s %s %s' \
+    "$(grep -c "^GET repos/acme/widget/issues/$1/comments " "$TMP/gh.log" || true)" \
+    "$(grep -c "^GET repos/acme/widget/pulls/$1/reviews " "$TMP/gh.log" || true)" \
+    "$(grep -c "^GET repos/acme/widget/pulls/$1/comments " "$TMP/gh.log" || true)" \
+    "$(grep "^GET graphql " "$TMP/gh.log" | grep -c "\"pr\": \"$1\"" || true)"
+}
+
+# An acknowledgement lands on PR 3 while its CodeRabbit gate runs. As in the
+# sweep, that evaluation is not published over it: its generation closes red
+# as an infrastructure error, and every later PR is still evaluated.
+CR_CHURN_PR=3 run_pass cr-churn workflow_run maintip schedule ""
+check "surface changed: PR 3's CodeRabbit generation closes red, once, as an infrastructure error" \
+  eval '[ "$(cr_verdict "$H3")" = "1|failure|CodeRabbit unresolved blocking findings — infra/config error (rc=2)" ] && [ "$RC" -ne 0 ] && grep -q "PR #3 comment surface changed while the gate ran" "$TMP/out.log"'
+check "surface changed: every PR is still evaluated, and an unchanged PR's verdict is published" \
+  eval '[ "$EVALUATED" = "1 2 3 4 5 6 7 8 9 10 11" ] && [ "$(grep -c "^coderabbit-severity-gate.sh" "$TMP/gates.log")" = 11 ] && [ "$(cr_verdict "$H1")" = "1|success|CodeRabbit unresolved blocking findings (publisher re-evaluation)" ]'
+check "the bracket reads each of the four surfaces once before and once after the gate" \
+  eval '[ "$(surface_reads 1)" = "2 2 2 2" ] && [ "$(surface_reads 3)" = "2 2 2 2" ]'
+
+# #2220 on the bracketed path: the CodeRabbit gate fails on the exhausted
+# budget. The pass stops, the red carries the back-off title, and the surface
+# is not read again after the failed gate.
+RL_FAIL_PR=3 RL_FAIL_GATE=coderabbit-severity-gate.sh run_pass cr-ratelimit workflow_run "$H1" pull_request ""
+check "rate-limited CodeRabbit gate: nothing is evaluated after it" \
+  [ "$(gates_ran)" = "coderabbit-severity-gate.sh:1 coderabbit-severity-gate.sh:3 codex-p1-gate.sh:1 codex-p1-gate.sh:3 merge-clearance-gate.sh:1 merge-clearance-gate.sh:3" ]
+check "rate-limited CodeRabbit gate: the back-off red, and no surface read after the gate" \
+  eval '[ "$(cr_verdict "$H3")" = "1|failure|CodeRabbit unresolved blocking findings — installation API budget exhausted (rc=2); re-evaluated after 2026-10-14T03:20:00Z" ] && [ "$(surface_reads 3)" = "1 1 1 1" ] && [ -z "$(writes_outside "$H1" "$H3")" ] && [ "$RC" -ne 0 ] && grep -q "Not evaluated: #4 #5 #7 #8 #9 #10 #11" "$TMP/out.log"'
+
+# The fingerprint read after PR 3's clean gate fails on the exhausted budget.
+# Its error reaches the #2220 stop: the generation closes with the back-off
+# red, and no later PR is evaluated. The clean gate is re-run once under the
+# evidence failure first, as in the sweep.
+CR_POST_RL_PR=3 run_pass cr-fp-ratelimit workflow_run "$H1" pull_request ""
+check "rate-limited fingerprint read: the gate re-runs once, and nothing is evaluated after it" \
+  [ "$(gates_ran)" = "coderabbit-severity-gate.sh:1 coderabbit-severity-gate.sh:3 coderabbit-severity-gate.sh:3 codex-p1-gate.sh:1 codex-p1-gate.sh:3 merge-clearance-gate.sh:1 merge-clearance-gate.sh:3" ]
+check "rate-limited fingerprint read: PR 3's CodeRabbit generation closes with the back-off red" \
+  eval '[ "$(cr_verdict "$H3")" = "1|failure|CodeRabbit unresolved blocking findings — installation API budget exhausted (rc=2); re-evaluated after 2026-10-14T03:20:00Z" ] && [ -z "$(writes_outside "$H1" "$H3")" ] && [ "$RC" -ne 0 ] && grep -q "Not evaluated: #4 #5 #7 #8 #9 #10 #11" "$TMP/out.log"'
+
+# Both fingerprint reads fail on the exhausted budget, so the gate is told the
+# surface is unreadable and holds (rc 3). That hold is the #2220 stop's
+# back-off red, with the mark due() reads, not the ordinary evidence hold.
+CR_BOTH_RL_PR=3 run_pass cr-both-ratelimit workflow_run "$H1" pull_request ""
+check "both fingerprint reads rate-limited: the hold is the back-off red, and the pass stops" \
+  eval '[ "$(cr_verdict "$H3")" = "1|failure|CodeRabbit unresolved blocking findings — installation API budget exhausted (rc=3); re-evaluated after 2026-10-14T03:20:00Z" ] && [ "$(grep -c "^coderabbit-severity-gate.sh	3$" "$TMP/gates.log")" = 1 ] && [ -z "$(writes_outside "$H1" "$H3")" ] && [ "$RC" -ne 0 ] && grep -q "Not evaluated: #4 #5 #7 #8 #9 #10 #11" "$TMP/out.log"'
 
 echo "required-check publisher due-only targeting tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
